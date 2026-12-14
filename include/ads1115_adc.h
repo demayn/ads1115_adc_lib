@@ -85,6 +85,7 @@ typedef struct
     uint8_t act_channel_idx;              // current channel being read in continuous mode
     uint8_t mean_idx[ADS1115_MAX_NUM_CH];
     bool mean_valid[ADS1115_MAX_NUM_CH];
+    TickType_t mean_tick[ADS1115_MAX_NUM_CH]; // time of the last completed mean, used to detect stale values
     uint8_t mean_num[ADS1115_MAX_NUM_CH]; // one sec for one mean val
     int16_t *mean_arr[ADS1115_MAX_NUM_CH];
     // mutex protects the values above

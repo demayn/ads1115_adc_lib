@@ -168,8 +168,9 @@ void adc_ads1115_cont_read_task(void *ads1115_v)
             }
             else
             {
-                ESP_LOGW(TAG, "no notification received");
-                // still read conversion to clear drdy flag (in case notification was missed due to timing or other issues), but log warning since this might indicate that notifications are not working properly
+                // no new conversion: conv_result holds nothing, so do not store it; the mean goes stale if this persists
+                ESP_LOGW(TAG, "no DRDY notification received (ADC 0x%02X)", adc->i2c_addr);
+                continue;
             }
             if (adc->mean_arr_mutex[adc->act_channel_idx] == NULL || adc->mean_arr[adc->act_channel_idx] == NULL)
             {
@@ -196,6 +197,7 @@ void adc_ads1115_cont_read_task(void *ads1115_v)
             {
                 adc->mean_idx[adc->act_channel_idx] = 0;
                 adc->mean_valid[adc->act_channel_idx] = true;
+                adc->mean_tick[adc->act_channel_idx] = xTaskGetTickCount();
                 xSemaphoreGive(adc->mean_arr_mutex[old_channel_idx]);
                 // move on to next channel
                 uint8_t next_channel_idx = adc_ads1115_next_channel_idx(adc->act_channel_idx);
@@ -280,6 +282,7 @@ void adc_ads1115_init(adc_ads1115 *adc, ads1115_cfg *config)
     {
         adc->mean_idx[i] = 0;
         adc->mean_valid[i] = false;
+        adc->mean_tick[i] = 0;
         adc->mean_num[i] = config->channel_mean_nums[i];
         adc->mean_arr[i] = NULL;
         adc->mean_arr_mutex[i] = NULL;
@@ -373,6 +376,19 @@ esp_err_t adc_ads1115_begin(adc_ads1115 *adc, i2c_master_bus_handle_t bus_hdl)
     return ESP_OK;
 }
 
+/// @brief Age above which a mean counts as stale: two full rounds over all active channels plus 1 s margin.
+static TickType_t mean_max_age_ticks(const adc_ads1115 *adc)
+{
+    double sample_ms = adc->use_drdy_interrupt ? 1000.0 / ads1115_sample_rates[adc->rate_cfg] : adc->read_task_period_ms;
+    double round_ms = 0;
+    for (int i = 0; i < ADS1115_MAX_NUM_CH; i++)
+    {
+        if (adc->mean_num[i] > 0)
+            round_ms += (adc->mean_num[i] + 1) * sample_ms + 100; // +1 discarded sample and 100 ms settling per channel switch
+    }
+    return pdMS_TO_TICKS((uint32_t)(2 * round_ms) + 1000);
+}
+
 /// @brief
 /// @param adc
 /// @param channel_idx specified channel idx to set pga and mux for OR -1 to use current config
@@ -401,8 +417,17 @@ esp_err_t adc_ads1115_read_raw(adc_ads1115 *adc, int8_t channel_idx, int16_t *re
         if (!adc->mean_valid[channel_idx])
         {
             xSemaphoreGive(adc->mean_arr_mutex[channel_idx]);
-            ESP_LOGE(TAG, "Mean value for channel %d not valid yet", channel_idx);
-            return ESP_ERR_INVALID_STATE; // mean value not valid yet
+            ESP_LOGD(TAG, "Mean value for channel %d not valid", channel_idx); // debug only: callers may poll at a high rate
+            return ESP_ERR_INVALID_STATE; // no mean value yet, or it became stale
+        }
+        if ((xTaskGetTickCount() - adc->mean_tick[channel_idx]) > mean_max_age_ticks(adc))
+        {
+            // the read task stopped delivering; drop the old value until a complete new mean is available
+            adc->mean_valid[channel_idx] = false;
+            adc->mean_idx[channel_idx] = 0;
+            xSemaphoreGive(adc->mean_arr_mutex[channel_idx]);
+            ESP_LOGE(TAG, "ADC 0x%02X channel %d: no new values, last one is stale", adc->i2c_addr, channel_idx);
+            return ESP_ERR_INVALID_STATE;
         }
         for (int i = 0; i < adc->mean_num[channel_idx]; i++)
             returnval += adc->mean_arr[channel_idx][i];
